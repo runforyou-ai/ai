@@ -22,8 +22,14 @@ import (
 type Capability string
 
 const (
-	// CapabilityVision 表示模型支持图像等多模态输入理解。
+	// CapabilityVision 表示模型支持图像输入理解。
 	CapabilityVision Capability = "vision"
+	// CapabilityAudio 表示模型支持原生音频输入理解。
+	CapabilityAudio Capability = "audio"
+	// CapabilityVideo 表示模型支持原生视频输入理解。
+	CapabilityVideo Capability = "video"
+	// CapabilityDocument 表示模型支持原生 PDF 等文档输入理解。
+	CapabilityDocument Capability = "document"
 	// CapabilityTools 表示模型支持工具调用（function calling）。
 	CapabilityTools Capability = "tools"
 	// CapabilityReasoning 表示模型支持深度推理与思考模式。
@@ -59,7 +65,11 @@ type Rule struct {
 	MinTokens         int      // 估算输入 token 下限，0 表示不限
 	MinTurns          int      // 对话轮次下限，0 表示不限
 	HasImages         *bool    // 非 nil 时要求请求是否包含图片与之匹配
+	HasAudio          *bool    // 非 nil 时要求请求是否包含原生音频与之匹配
+	HasVideo          *bool    // 非 nil 时要求请求是否包含原生视频与之匹配
+	HasDocument       *bool    // 非 nil 时要求请求是否包含原生文档（如 PDF）与之匹配
 	HasTools          *bool    // 非 nil 时要求请求是否携带工具定义与之匹配
+	ToolFailed        *bool    // 非 nil 时要求最近一次工具调用是否失败与之匹配
 	ReasoningRequired *bool    // 非 nil 时要求请求是否显式开启推理与之匹配
 	Keywords          []string // 任意关键词出现在最近用户消息中即匹配（不区分大小写）
 	Pattern           string   // Go 正则表达式，命中最近用户消息即匹配；为空表示不限
@@ -81,7 +91,7 @@ const (
 const defaultTimeout = 2 * time.Second
 
 // defaultInstructions 是发给 ai.Decider 的默认路由分类指令。
-const defaultInstructions = "根据请求的复杂度、所需推理深度、代码/工具任务难度和上下文特征，为本次对话选择性价比最合适的模型档位。"
+const defaultInstructions = "优先选择能胜任当前任务的最低成本模型档位，仅当任务明确需要更强推理、复杂排障或高风险处理时选择更高档位。"
 
 // Policy 是一套完整的智能路由策略定义。
 type Policy struct {
@@ -89,7 +99,7 @@ type Policy struct {
 	Rules            []Rule        // 前置确定性短路规则，按声明顺序匹配
 	FallbackModel    string        // 兜底模型 ID，分类器失败或档位不可用时回退
 	Instructions     string        // 发给分类器的总体指令；为空时使用默认指令
-	MinConfidence    float64       // 分类器最低置信度（0~1），低于此值或未返回置信度时向更高 Rank 升档；0 表示不强制升档
+	MinConfidence    float64       // 选中非最低可用档位所需的最低置信度（0~1），低于此值或未返回置信度时回落至更低可用档位；0 表示不检查
 	Timeout          time.Duration // 单次分类器调用超时上限；<= 0 时使用默认 2 秒
 	SessionMode      SessionMode   // 会话粘性策略，为空时按 SessionStateless 处理
 	StrictCandidates bool          // 为 true 且提供了候选模型画像时，拒绝未在候选池中声明的模型
@@ -145,7 +155,10 @@ type Message struct {
 type Request struct {
 	EstInputTokens     int       // 估算输入 token 数
 	TurnCount          int       // 对话轮次数
-	HasImages          bool      // 是否包含图片等多模态内容
+	HasImages          bool      // 是否包含图像输入
+	HasAudio           bool      // 是否包含原生音频输入
+	HasVideo           bool      // 是否包含原生视频输入
+	HasDocument        bool      // 是否包含原生 PDF 等文档输入
 	HasTools           bool      // 是否携带工具定义
 	ToolCount          int       // 工具定义数量
 	InToolLoop         bool      // 是否处于工具调用循环中
@@ -191,6 +204,7 @@ type Decision struct {
 	ClassifierModel string             // 分类器实际使用的模型名
 	ClassifierErr   error              // 分类器调用失败时的原始错误，便于结构化监控和错误分类
 	Escalated       bool               // 是否触发了升档
+	PreserveSession bool               // 为 true 表示本次为单轮临时能力旁路，调用方应保留原有会话绑定不覆写
 }
 
 // compiledRule 保存预编译正则后的规则。
@@ -280,16 +294,17 @@ func (r *Router) Decide(ctx context.Context, req Request) Decision {
 	}
 
 	var (
-		chosenIdx    = -1
-		reasonKind   ReasonKind
-		reason       string
-		conf         float64
-		probs        map[string]float64
-		inTokens     int
-		outTokens    int
-		clfModel     string
-		escalated    bool
-		explicitHint bool
+		chosenIdx       = -1
+		reasonKind      ReasonKind
+		reason          string
+		conf            float64
+		probs           map[string]float64
+		inTokens        int
+		outTokens       int
+		clfModel        string
+		escalated       bool
+		explicitHint    bool
+		preserveSession bool
 	)
 
 	// 2. 调用方显式档位提示（请求头覆盖），优先级高于规则与会话粘性。
@@ -324,34 +339,57 @@ func (r *Router) Decide(ctx context.Context, req Request) Decision {
 		}
 	}
 
-	// 4. 会话粘性（sticky）：未命中显式提示或规则，且锁定模型满足硬约束时直接复用。
-	if chosenIdx < 0 && r.policy.SessionMode == SessionSticky && req.SessionModel != "" && r.eligible(req.SessionModel, req) {
-		tierKey := req.SessionTier
-		if _, ok := r.tierByKey[tierKey]; !ok {
-			tierKey = r.tierOfModel(req.SessionModel)
-		}
-		models := r.buildChain(tierKey, req, req.SessionModel)
-		if len(models) > 0 {
-			return finish(Decision{
-				Tier:       tierKey,
-				Models:     models,
-				ReasonKind: ReasonSticky,
-				Reason:     "sticky:" + tierKey,
-			})
+	// 4. 会话粘性（sticky）：未命中显式提示或规则时，原锁定模型满足硬约束则直接复用；
+	// 若仅因当前轮次硬能力约束（如临时音频/PDF/推理）导致原模型不满足，标记 PreserveSession 以免单轮旁路覆写原会话绑定。
+	if chosenIdx < 0 && r.policy.SessionMode == SessionSticky && req.SessionModel != "" {
+		if r.eligible(req.SessionModel, req) {
+			tierKey := req.SessionTier
+			if _, ok := r.tierByKey[tierKey]; !ok {
+				tierKey = r.tierOfModel(req.SessionModel)
+			}
+			models := r.buildChain(tierKey, req, req.SessionModel)
+			if len(models) > 0 {
+				return finish(Decision{
+					Tier:       tierKey,
+					Models:     models,
+					ReasonKind: ReasonSticky,
+					Reason:     "sticky:" + tierKey,
+				})
+			}
+		} else {
+			preserveSession = true
 		}
 	}
 
-	// 5. 只升不降（escalate_only）顶档短路：当前会话档位已是最高可用 Rank 时跳过分类器直接沿用。
-	if chosenIdx < 0 && r.policy.SessionMode == SessionEscalateOnly && req.SessionTier != "" {
-		if prevIdx, ok := r.tierByKey[req.SessionTier]; ok && slices.Contains(viable, prevIdx) {
-			if _, hasHigher := r.nextHigher(prevIdx, viable); !hasHigher {
-				tierKey := r.tiers[prevIdx].Key
+	// 5. 只升不降（escalate_only）短路：工具正常回传轮直接沿用会话模型，避免同轮换模型破坏缓存；
+	// 当前会话档位已是最高可用 Rank 时同样跳过分类器直接沿用。
+	if chosenIdx < 0 && r.policy.SessionMode == SessionEscalateOnly {
+		if req.InToolLoop && !req.LastToolFailed && lastMessageIsTool(req.Messages) && req.SessionModel != "" && r.eligible(req.SessionModel, req) {
+			tierKey := req.SessionTier
+			if _, ok := r.tierByKey[tierKey]; !ok {
+				tierKey = r.tierOfModel(req.SessionModel)
+			}
+			models := r.buildChain(tierKey, req, req.SessionModel)
+			if len(models) > 0 {
 				return finish(Decision{
 					Tier:       tierKey,
-					Models:     r.buildChain(tierKey, req, r.eligibleSessionModel(req)),
+					Models:     models,
 					ReasonKind: ReasonSticky,
-					Reason:     "sticky_floor:" + tierKey,
+					Reason:     "sticky:tool_loop",
 				})
+			}
+		}
+		if req.SessionTier != "" {
+			if prevIdx, ok := r.tierByKey[req.SessionTier]; ok && slices.Contains(viable, prevIdx) {
+				if _, hasHigher := r.nextHigher(prevIdx, viable); !hasHigher {
+					tierKey := r.tiers[prevIdx].Key
+					return finish(Decision{
+						Tier:       tierKey,
+						Models:     r.buildChain(tierKey, req, r.eligibleSessionModel(req)),
+						ReasonKind: ReasonSticky,
+						Reason:     "sticky_floor:" + tierKey,
+					})
+				}
 			}
 		}
 	}
@@ -375,6 +413,7 @@ func (r *Router) Decide(ctx context.Context, req Request) Decision {
 		if err != nil {
 			d := r.fallbackDecision(req, "classifier_error:"+err.Error())
 			d.ClassifierErr = err
+			d.PreserveSession = preserveSession
 			return finish(d)
 		}
 		inTokens, outTokens, clfModel = res.InputTokens, res.OutputTokens, res.Model
@@ -382,12 +421,14 @@ func (r *Router) Decide(ctx context.Context, req Request) Decision {
 		if ans.Refused {
 			d := r.fallbackDecision(req, "classifier_refused")
 			d.InputTokens, d.OutputTokens, d.ClassifierModel = inTokens, outTokens, clfModel
+			d.PreserveSession = preserveSession
 			return finish(d)
 		}
 		idx, ok := r.tierByKey[ans.Choice]
 		if !ok {
 			d := r.fallbackDecision(req, "classifier_unknown_tier:"+ans.Choice)
 			d.InputTokens, d.OutputTokens, d.ClassifierModel = inTokens, outTokens, clfModel
+			d.PreserveSession = preserveSession
 			return finish(d)
 		}
 		probs = make(map[string]float64, len(viable))
@@ -400,13 +441,11 @@ func (r *Router) Decide(ctx context.Context, req Request) Decision {
 		reasonKind = ReasonClassifier
 		reason = fmt.Sprintf("classifier:%s(%.2f)", r.tiers[chosenIdx].Key, conf)
 
-		// 置信度低于阈值或分类器未给出置信度时，保守向更高 Rank 升档。
+		// 选中非最低可用档位但置信度低于升档门槛时，回落到更低可用档位。
 		if r.policy.MinConfidence > 0 && (!ans.HasConfidence || conf < r.policy.MinConfidence) {
-			if higher, ok := r.nextHigher(chosenIdx, viable); ok {
+			if lower, ok := r.bestLower(chosenIdx, viable, probs); ok {
 				origKey := r.tiers[chosenIdx].Key
-				chosenIdx = higher
-				escalated = true
-				reasonKind = ReasonEscalated
+				chosenIdx = lower
 				reason = fmt.Sprintf("low_confidence:%s(%.2f)->%s", origKey, conf, r.tiers[chosenIdx].Key)
 			}
 		}
@@ -446,6 +485,7 @@ func (r *Router) Decide(ctx context.Context, req Request) Decision {
 		OutputTokens:    outTokens,
 		ClassifierModel: clfModel,
 		Escalated:       escalated,
+		PreserveSession: preserveSession,
 	})
 }
 
@@ -461,6 +501,15 @@ func (r *Router) eligible(modelID string, req Request) bool {
 		return false
 	}
 	if req.HasImages && r.hasCapPool[CapabilityVision] && !c.HasCapability(CapabilityVision) {
+		return false
+	}
+	if req.HasAudio && r.hasCapPool[CapabilityAudio] && !c.HasCapability(CapabilityAudio) {
+		return false
+	}
+	if req.HasVideo && r.hasCapPool[CapabilityVideo] && !c.HasCapability(CapabilityVideo) {
+		return false
+	}
+	if req.HasDocument && r.hasCapPool[CapabilityDocument] && !c.HasCapability(CapabilityDocument) {
 		return false
 	}
 	if req.HasTools && r.hasCapPool[CapabilityTools] && !c.HasCapability(CapabilityTools) {
@@ -514,6 +563,39 @@ func (r *Router) nextHigher(current int, viable []int) (int, bool) {
 	return 0, false
 }
 
+// bestLower 在 viable 中查找 Rank 严格小于 current 的最佳回落档位：
+// 优先选取分类器概率最高的更低档位；无有效概率分布时直接回落到最低可用档位。
+func (r *Router) bestLower(current int, viable []int, probs map[string]float64) (int, bool) {
+	curRank := r.tiers[current].Rank
+	bestIdx := -1
+	bestProb := -1.0
+	firstLower := -1
+	for _, vi := range viable {
+		if r.tiers[vi].Rank >= curRank {
+			continue
+		}
+		if firstLower < 0 {
+			firstLower = vi
+		}
+		if p := probs[r.tiers[vi].Key]; p > bestProb {
+			bestProb = p
+			bestIdx = vi
+		}
+	}
+	if firstLower < 0 {
+		return 0, false
+	}
+	if bestProb > 0 && bestIdx >= 0 {
+		return bestIdx, true
+	}
+	return firstLower, true
+}
+
+// lastMessageIsTool 判断消息列表的最后一条是否为工具返回消息。
+func lastMessageIsTool(msgs []Message) bool {
+	return len(msgs) > 0 && msgs[len(msgs)-1].Role == "tool"
+}
+
 // matchRule 按顺序检查前置确定性规则，返回第一条命中的规则。
 func (r *Router) matchRule(req Request) (Rule, bool) {
 	userText := latestUserText(req.Messages)
@@ -529,7 +611,19 @@ func (r *Router) matchRule(req Request) (Rule, bool) {
 		if rule.HasImages != nil && req.HasImages != *rule.HasImages {
 			continue
 		}
+		if rule.HasAudio != nil && req.HasAudio != *rule.HasAudio {
+			continue
+		}
+		if rule.HasVideo != nil && req.HasVideo != *rule.HasVideo {
+			continue
+		}
+		if rule.HasDocument != nil && req.HasDocument != *rule.HasDocument {
+			continue
+		}
 		if rule.HasTools != nil && req.HasTools != *rule.HasTools {
+			continue
+		}
+		if rule.ToolFailed != nil && req.LastToolFailed != *rule.ToolFailed {
 			continue
 		}
 		if rule.ReasoningRequired != nil && req.ReasoningRequested != *rule.ReasoningRequired {
@@ -570,9 +664,10 @@ func latestUserText(msgs []Message) string {
 
 // routingPayload 是发送给 ai.Decider 的去噪结构化材料。
 type routingPayload struct {
-	Signals        routingSignals `json:"signals"`
-	SystemSummary  string         `json:"system_summary,omitempty"`
-	RecentMessages []Message      `json:"recent_messages,omitempty"`
+	Signals           routingSignals `json:"signals"`
+	LatestUserMessage string         `json:"latest_user_message,omitempty"`
+	SystemSummary     string         `json:"system_summary,omitempty"`
+	RecentMessages    []Message      `json:"recent_messages,omitempty"`
 }
 
 // routingSignals 汇总与任务难度相关的结构化元信号。
@@ -580,6 +675,9 @@ type routingSignals struct {
 	EstInputTokens     int  `json:"est_input_tokens"`
 	TurnCount          int  `json:"turn_count"`
 	HasImages          bool `json:"has_images"`
+	HasAudio           bool `json:"has_audio,omitempty"`
+	HasVideo           bool `json:"has_video,omitempty"`
+	HasDocument        bool `json:"has_document,omitempty"`
 	HasTools           bool `json:"has_tools"`
 	ToolCount          int  `json:"tool_count,omitempty"`
 	InToolLoop         bool `json:"in_tool_loop,omitempty"`
@@ -606,6 +704,9 @@ func (r *Router) classify(ctx context.Context, req Request, viable []int) (ai.De
 			EstInputTokens:     req.EstInputTokens,
 			TurnCount:          req.TurnCount,
 			HasImages:          req.HasImages,
+			HasAudio:           req.HasAudio,
+			HasVideo:           req.HasVideo,
+			HasDocument:        req.HasDocument,
 			HasTools:           req.HasTools,
 			ToolCount:          req.ToolCount,
 			InToolLoop:         req.InToolLoop,
@@ -613,8 +714,9 @@ func (r *Router) classify(ctx context.Context, req Request, viable []int) (ai.De
 			StructuredOutput:   req.StructuredOutput,
 			ReasoningRequested: req.ReasoningRequested,
 		},
-		SystemSummary:  req.SystemSummary,
-		RecentMessages: req.Messages,
+		LatestUserMessage: truncateRunes(strings.TrimSpace(latestUserText(req.Messages)), 800),
+		SystemSummary:     req.SystemSummary,
+		RecentMessages:    req.Messages,
 	}
 	return r.decider.Decide(tctx, ai.DecisionRequest{
 		Input:     payload,
@@ -760,6 +862,9 @@ func Summarize(messages []Message, maxRunes int) (systemSummary string, recent [
 		limit := remain
 		if i < len(tail)-1 {
 			limit = min(limit, maxRunes/4)
+		}
+		if m.Role == "tool" {
+			limit = min(limit, 160)
 		}
 		m.Content = truncateRunes(m.Content, limit)
 		remain -= utf8.RuneCountInString(m.Content)

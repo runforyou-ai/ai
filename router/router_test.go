@@ -64,14 +64,20 @@ func TestPolicyValidate(t *testing.T) {
 	assert.ErrorContains(t, err, "invalid pattern")
 }
 
-func TestDecideClassifierAndLowConfidenceEscalation(t *testing.T) {
+func TestDecideClassifierAndConfidenceGate(t *testing.T) {
 	t.Parallel()
 	decider := aitest.NewDecider(
 		map[string]ai.Answer{
-			"tier": {Choice: "fast", Confidence: 0.92, Probabilities: []float64{0.92, 0.06, 0.02}},
+			"tier": {Choice: "fast", Confidence: 0.92, HasConfidence: true, Probabilities: []float64{0.92, 0.06, 0.02}},
 		},
 		map[string]ai.Answer{
-			"tier": {Choice: "fast", Confidence: 0.52, Probabilities: []float64{0.52, 0.38, 0.10}},
+			"tier": {Choice: "fast", Confidence: 0.49, HasConfidence: true, Probabilities: []float64{0.49, 0.35, 0.16}},
+		},
+		map[string]ai.Answer{
+			"tier": {Choice: "strong", Confidence: 0.52, HasConfidence: true, Probabilities: []float64{0.38, 0.10, 0.52}},
+		},
+		map[string]ai.Answer{
+			"tier": {Choice: "strong", Confidence: 0.85, HasConfidence: true, Probabilities: []float64{0.05, 0.10, 0.85}},
 		},
 	)
 	r, err := router.New(samplePolicy(), sampleCandidates(), decider)
@@ -85,12 +91,24 @@ func TestDecideClassifierAndLowConfidenceEscalation(t *testing.T) {
 	assert.False(t, d.Escalated)
 	assert.InDelta(t, 0.92, d.Confidence, 1e-6)
 
-	// 置信度低于 0.7 自动向更高 Rank 升档至 balanced。
+	// 命中最低可用档位 fast 时即使置信度低于 0.7 也保持 fast，不反向升档。
+	d = r.Decide(t.Context(), router.Request{Messages: []router.Message{{Role: "user", Content: "普通催单"}}})
+	assert.Equal(t, "fast", d.Tier)
+	assert.Equal(t, router.ReasonClassifier, d.ReasonKind)
+	assert.False(t, d.Escalated)
+
+	// 选中高档位 strong 但置信度 0.52 低于 0.7，回落至更低档位中概率最高的 fast。
 	d = r.Decide(t.Context(), router.Request{Messages: []router.Message{{Role: "user", Content: "有点模糊的问题"}}})
-	assert.Equal(t, "balanced", d.Tier)
-	assert.Equal(t, router.ReasonEscalated, d.ReasonKind)
-	assert.True(t, d.Escalated)
-	assert.Equal(t, []string{"claude-sonnet", "claude-opus", "gpt-5", "deepseek-chat"}, d.Models)
+	assert.Equal(t, "fast", d.Tier)
+	assert.Equal(t, router.ReasonClassifier, d.ReasonKind)
+	assert.False(t, d.Escalated)
+	assert.Equal(t, "low_confidence:strong(0.52)->fast", d.Reason)
+
+	// 高置信度 0.85 >= 0.7 允许进入 strong。
+	d = r.Decide(t.Context(), router.Request{Messages: []router.Message{{Role: "user", Content: "复杂架构推理"}}})
+	assert.Equal(t, "strong", d.Tier)
+	assert.Equal(t, router.ReasonClassifier, d.ReasonKind)
+	assert.Equal(t, []string{"claude-opus", "gpt-5", "claude-sonnet", "deepseek-chat"}, d.Models)
 }
 
 func TestDecideCapabilityFilteringSkipsClassifierWhenSingleTierLeft(t *testing.T) {
@@ -110,6 +128,31 @@ func TestDecideCapabilityFilteringSkipsClassifierWhenSingleTierLeft(t *testing.T
 	assert.Equal(t, "strong", d.Tier)
 	assert.Equal(t, []string{"gpt-5"}, d.Models)
 	assert.Empty(t, decider.Requests())
+
+	// 细分多模态能力（audio/document）：fast 支持 vision 但不支持 audio/document，图片走 fast，音频/PDF 硬过滤到 balanced。
+	pMedia := router.Policy{
+		Tiers: []router.Tier{
+			{Key: "fast", Rank: 1, Models: []string{"m-vision"}},
+			{Key: "balanced", Rank: 2, Models: []string{"m-omni"}},
+		},
+	}
+	cMedia := []router.Candidate{
+		{ID: "m-vision", Capabilities: []router.Capability{router.CapabilityVision}},
+		{ID: "m-omni", Capabilities: []router.Capability{router.CapabilityVision, router.CapabilityAudio, router.CapabilityVideo, router.CapabilityDocument}},
+	}
+	rMedia, err := router.New(pMedia, cMedia, nil)
+	require.NoError(t, err)
+	d = rMedia.Decide(t.Context(), router.Request{HasImages: true})
+	assert.Equal(t, "fast", d.Tier)
+	assert.Equal(t, []string{"m-vision", "m-omni"}, d.Models)
+
+	d = rMedia.Decide(t.Context(), router.Request{HasAudio: true})
+	assert.Equal(t, "balanced", d.Tier)
+	assert.Equal(t, []string{"m-omni"}, d.Models)
+
+	d = rMedia.Decide(t.Context(), router.Request{HasDocument: true})
+	assert.Equal(t, "balanced", d.Tier)
+	assert.Equal(t, []string{"m-omni"}, d.Models)
 }
 
 func TestDecideRulesAndHint(t *testing.T) {
@@ -168,10 +211,11 @@ func TestDecideSessionStickyAndEscalateOnly(t *testing.T) {
 	assert.Equal(t, "deepseek-chat", d.Models[0])
 	assert.Empty(t, decider.Requests())
 
-	// 若新一轮带图片而锁定模型不支持 vision，自动打破粘性重新决策。
+	// 若新一轮带图片而锁定模型不支持 vision，自动单轮旁路并标记 PreserveSession 保留原会话绑定。
 	d = r.Decide(t.Context(), router.Request{SessionTier: "fast", SessionModel: "deepseek-chat", HasImages: true})
 	assert.Equal(t, "balanced", d.Tier)
 	assert.Equal(t, "claude-sonnet", d.Models[0])
+	assert.True(t, d.PreserveSession)
 	assert.Len(t, decider.Requests(), 1)
 
 	// EscalateOnly：只升不降。
@@ -203,10 +247,26 @@ func TestDecideSessionStickyAndEscalateOnly(t *testing.T) {
 	assert.Equal(t, "claude-opus", d.Models[0])
 	assert.Len(t, decider2.Requests(), 2)
 
-	// 显式 TierHint 和确定性规则优先级高于 SessionSticky。
+	// EscalateOnly 下工具正常回传轮直接复用会话模型并跳过分类器，避免同轮半路换模型。
+	d = r2.Decide(t.Context(), router.Request{
+		SessionTier:  "fast",
+		SessionModel: "deepseek-chat",
+		InToolLoop:   true,
+		Messages:     []router.Message{{Role: "user", Content: "查单"}, {Role: "tool", Content: `{"status":"ok"}`}},
+	})
+	assert.Equal(t, "fast", d.Tier)
+	assert.Equal(t, router.ReasonSticky, d.ReasonKind)
+	assert.Equal(t, "sticky:tool_loop", d.Reason)
+	assert.Equal(t, "deepseek-chat", d.Models[0])
+	assert.Len(t, decider2.Requests(), 2)
+
+	// 显式 TierHint 和确定性规则（含工具报错）优先级高于 SessionSticky。
 	pRule := samplePolicy()
 	pRule.SessionMode = router.SessionSticky
-	pRule.Rules = []router.Rule{{Name: "sql-debug", Tier: "strong", Keywords: []string{"deadlock"}}}
+	pRule.Rules = []router.Rule{
+		{Name: "sql-debug", Tier: "strong", Keywords: []string{"deadlock"}},
+		{Name: "tool-failed", Tier: "strong", ToolFailed: boolPtr(true)},
+	}
 	r3, err := router.New(pRule, sampleCandidates(), aitest.NewDecider())
 	require.NoError(t, err)
 	d = r3.Decide(t.Context(), router.Request{SessionTier: "fast", SessionModel: "deepseek-chat", TierHint: "strong"})
@@ -218,6 +278,14 @@ func TestDecideSessionStickyAndEscalateOnly(t *testing.T) {
 	})
 	assert.Equal(t, "strong", d.Tier)
 	assert.Equal(t, router.ReasonRule, d.ReasonKind)
+	d = r3.Decide(t.Context(), router.Request{
+		SessionTier: "fast", SessionModel: "deepseek-chat",
+		InToolLoop: true, LastToolFailed: true,
+		Messages: []router.Message{{Role: "user", Content: "查单"}, {Role: "tool", Content: "error: timeout", IsError: true}},
+	})
+	assert.Equal(t, "strong", d.Tier)
+	assert.Equal(t, router.ReasonRule, d.ReasonKind)
+	assert.Equal(t, "rule:tool-failed", d.Reason)
 
 	// SessionEscalateOnly 下经能力升档的显式 TierHint 不得被 sticky_floor 覆盖。
 	pEscHint := router.Policy{
@@ -249,7 +317,7 @@ func TestDecideSessionStickyAndEscalateOnly(t *testing.T) {
 
 func TestDecideEqualRankAndStrictCandidates(t *testing.T) {
 	t.Parallel()
-	// 同 Rank 档位在低置信度时只向更高 Rank 升档。
+	// 选中更高 Rank 档位但置信度不足时，回落到更低 Rank 中概率最高者。
 	p := router.Policy{
 		Tiers: []router.Tier{
 			{Key: "fast_a", Rank: 1, Models: []string{"m-a"}},
@@ -265,13 +333,14 @@ func TestDecideEqualRankAndStrictCandidates(t *testing.T) {
 		{ID: "m-strong"},
 	}
 	decider := aitest.NewDecider(map[string]ai.Answer{
-		"tier": {Choice: "fast_a", Confidence: 0.4, Probabilities: []float64{0.4, 0.3, 0.3}},
+		"tier": {Choice: "strong", Confidence: 0.45, HasConfidence: true, Probabilities: []float64{0.20, 0.35, 0.45}},
 	})
 	r, err := router.New(p, cands, decider)
 	require.NoError(t, err)
 	d := r.Decide(t.Context(), router.Request{})
-	assert.Equal(t, "strong", d.Tier)
-	assert.True(t, d.Escalated)
+	assert.Equal(t, "fast_b", d.Tier)
+	assert.False(t, d.Escalated)
+	assert.Equal(t, "low_confidence:strong(0.45)->fast_b", d.Reason)
 
 	// StrictCandidates 拒绝未在候选池中声明的模型。
 	pStrict := router.Policy{
